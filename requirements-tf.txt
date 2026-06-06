@@ -1,0 +1,5 @@
+# MACE-TF: TensorFlow MACE Inference Dependencies
+# Install: pip install -r requirements-tf.txt
+
+tensorflow>=2.12
+numpy>=1.24

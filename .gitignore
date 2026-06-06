@@ -16,8 +16,10 @@ build/
 # IDE
 .idea/
 .vscode/
-*.txt
 *.log
+
+# Requirements files should NOT be ignored
+!requirements*.txt
 
 # Distribution
 dist/
