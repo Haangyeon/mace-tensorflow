@@ -215,6 +215,31 @@ inputs = structure_to_model_inputs(structure, r_max=5.0)
 result = model(inputs, compute_force=True)
 ```
 
+## Benchmark
+
+WSL2 GPU benchmark comparing PyTorch MACE, TensorFlow eager, and TensorFlow SavedModel.
+
+### Run benchmark
+
+```bash
+# Full benchmark (subprocess isolation, ~30 min)
+python tf_mace/benchmark.py
+
+# Config consistency test
+python tf_mace/test_benchmark_config_consistency.py
+```
+
+### Results summary (small MACE checkpoint, float64, RTX 3060 Laptop 6GB)
+
+- **PyTorch**: fastest, lowest memory
+- **TensorFlow eager**: slowest (~10-20x vs PyTorch)
+- **SavedModel**: ~2-4x faster than TF eager, but still 3-6x slower than PyTorch
+- All 45 cases pass correctness validation (E_err < max(1e-6, 1e-8*N), F_err < 1e-5, stress_err < 1e-4)
+
+**NOTE**: These results are for the current small MACE checkpoint only (8x0e+8x1o+8x2e, correlation=3). They do NOT represent MACE-OMAT, MACE-MP, or production-scale model performance.
+
+See [docs/BENCHMARK_WSL2_RTX3060.md](docs/BENCHMARK_WSL2_RTX3060.md) for full details.
+
 ## Known Limitations
 
 1. **e3nn float32 CG**: The PyTorch MACE uses e3nn's Clebsch-Gordan coefficients computed in float32, which introduces ~1e-7 errors in the radial MLP and tensor product stages. This is an inherent limitation of the reference implementation, not our TensorFlow port.

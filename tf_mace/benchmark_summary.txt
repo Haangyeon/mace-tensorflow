@@ -1,0 +1,30 @@
+MACE Benchmark Summary
+============================================================
+
+Correctness: ALL PASS
+
+Speed comparison (100 atoms non-PBC energy):
+       PyTorch: 8.1 ms
+    TensorFlow: 237.4 ms
+    SavedModel: 33.2 ms
+
+Speed comparison (100 atoms non-PBC energy_forces):
+       PyTorch: 28.2 ms
+    TensorFlow: 397.5 ms
+    SavedModel: 59.6 ms
+
+Peak memory (100 atoms non-PBC energy_forces):
+       PyTorch: 0.051 GB
+    TensorFlow: 0.126 GB
+    SavedModel: 0.184 GB
+
+SavedModel vs TF eager speedup:
+  100 atoms energy: 7.15x
+  500 atoms energy: 2.65x
+  100 atoms energy_forces: 6.67x
+  500 atoms energy_forces: 1.49x
+
+============================================================
+NOTE: Results are for the current small MACE checkpoint,
+float64, WSL2 RTX 3060 Laptop 6GB only.
+Cannot be extrapolated to MACE-OMAT or production models.

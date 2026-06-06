@@ -42,3 +42,15 @@ dist/
 *.png
 /scripts
 *.cube
+
+# Trae IDE
+.trae/
+
+# Benchmark temp files
+tf_mace/ref_data/_bench_input_*.json
+tf_mace/ref_data/savedmodel_bench/
+
+# Debug scripts (not for production)
+tf_mace/_check_*.py
+tf_mace/_debug_*.py
+tf_mace/benchmark_correctness_debug.py

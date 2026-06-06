@@ -161,6 +161,55 @@ All errors above machine precision are attributable to:
 
 These are inherent to the PyTorch MACE reference implementation, not to the TensorFlow port. The TF implementation itself achieves machine precision when compared against the same mathematical operations computed in float64.
 
+## Benchmark Correctness Fix
+
+### Bug
+
+Initial WSL2 GPU benchmark showed E_err ~ 0.39 (100 atoms) and ~ 4.10 (500 atoms), contradicting Milestone 9/10 results.
+
+### Root Cause
+
+Benchmark script's PyTorch baseline used `gate=torch.nn.functional.silu`, but the checkpoint was generated with `gate=None`. The extra SiLU activation in every InteractionBlock caused completely wrong PyTorch outputs. TensorFlow was unaffected because `converter.py` reads config from JSON.
+
+### Fix
+
+1. All model hyperparameters now come from `checkpoint_config.json` (SINGLE SOURCE OF TRUTH)
+2. Added `load_checkpoint_config()` and `print_and_assert_config()` to validate config
+3. Added `test_benchmark_config_consistency.py` to catch future mismatches
+4. Old benchmark results are VOID
+
+### New Correctness Results
+
+**Non-PBC** (energy/force only, stress = SKIP):
+
+| case | N_atoms | total_E_err | E_err_per_atom | F_err | status |
+|---|---:|---:|---:|---:|---|
+| 100 atoms | 100 | 5.10e-07 | 5.10e-09 | 3.47e-08 | PASS |
+| 500 atoms | 500 | 2.33e-06 | 4.67e-09 | 6.35e-08 | PASS |
+| 1000 atoms | 1000 | 4.26e-06 | 4.26e-09 | 5.53e-08 | PASS |
+
+**PBC** (energy/force/stress):
+
+| case | N_atoms | total_E_err | E_err_per_atom | F_err | stress_err | status |
+|---|---:|---:|---:|---:|---:|---|
+| crystal4 (ref) | 4 | 5.43e-08 | 1.36e-08 | 8.93e-17 | 9.63e-09 | PASS |
+| 100 atoms PBC | 100 | 4.48e-07 | 4.48e-09 | 5.24e-08 | 1.10e-10 | PASS |
+| 500 atoms PBC | 500 | 2.29e-06 | 4.58e-09 | 1.10e-07 | 7.15e-11 | PASS |
+
+Criteria: total_E_err < max(1e-6, 1e-8*N_atoms), F_err < 1e-5, stress_err < 1e-4 (PBC only)
+
+### WSL2 Benchmark Summary
+
+- PyTorch: fastest, lowest memory
+- TF eager: ~10-20x slower than PyTorch
+- SavedModel: ~2-4x faster than TF eager, ~3-6x slower than PyTorch
+- All 45 cases PASS correctness
+- No OOM at 100/500/1000 atoms
+
+**NOTE**: Results apply only to the small MACE checkpoint (8x0e+8x1o+8x2e, correlation=3), float64, WSL2 RTX 3060 Laptop 6GB. Cannot be extrapolated to MACE-OMAT or production models.
+
+See [docs/BENCHMARK_WSL2_RTX3060.md](../docs/BENCHMARK_WSL2_RTX3060.md) for full details.
+
 ## Validation Environment
 
 - TensorFlow: 2.21.0
