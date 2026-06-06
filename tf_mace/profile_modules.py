@@ -264,9 +264,9 @@ def main():
     r_max = config['r_max']
 
     cases = [
+        ('non-PBC 100 atoms', lambda: generate_random_system(100, r_max=r_max, seed=SEED, pbc=False)),
         ('non-PBC 500 atoms', lambda: generate_random_system(500, r_max=r_max, seed=SEED, pbc=False)),
-        ('non-PBC 1000 atoms', lambda: generate_random_system(1000, r_max=r_max, seed=SEED, pbc=False)),
-        ('PBC 500 atoms', lambda: generate_random_system(500, r_max=r_max, seed=SEED, pbc=True)),
+        ('PBC 100 atoms', lambda: generate_random_system(100, r_max=r_max, seed=SEED, pbc=True)),
     ]
 
     all_results = []
