@@ -1,0 +1,34 @@
+{
+  "r_max": 5.0,
+  "num_bessel": 8,
+  "num_polynomial_cutoff": 5,
+  "max_ell": 2,
+  "num_interactions": 2,
+  "num_elements": 4,
+  "hidden_irreps": "8x0e+8x1o+8x2e",
+  "MLP_irreps": "16x0e",
+  "correlation": [
+    3,
+    3
+  ],
+  "atomic_numbers": [
+    1,
+    6,
+    8,
+    7
+  ],
+  "avg_num_neighbors": 8.0,
+  "radial_MLP": [
+    64,
+    64,
+    64
+  ],
+  "atomic_energies": [
+    0.0,
+    -1.0,
+    -2.0,
+    -3.0
+  ],
+  "apply_cutoff": true,
+  "use_last_readout_only": false
+}
