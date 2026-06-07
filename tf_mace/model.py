@@ -332,35 +332,354 @@ class MACEEnergyModel(tf.keras.layers.Layer):
                     LinearReadoutBlock(hidden_irreps, dtype=dtype)
                 )
 
-    def call(self, inputs, compute_force=False, compute_stress=False):
-        """
-        Complete forward pass: positions → total_energy (+ optional forces/stress).
+    # ================================================================
+    # Public API: three forward paths
+    # ================================================================
+
+    def call(self, inputs, compute_force=False, compute_stress=False,
+             forward_mode='inference'):
+        """Dispatch to the appropriate forward path.
 
         Args:
-            inputs: dict with keys:
-                'positions': (n_atoms, 3) float64
-                'edge_index': (2, n_edges) int32/int64
-                'node_attrs': (n_atoms, num_elements) float64 one-hot
-                'batch': (n_atoms,) int32 batch assignment
-                Optional:
-                'shifts': (n_edges, 3) periodic shifts (fractional)
-                'cell': (3, 3) cell matrix for PBC
-            compute_force: If True, compute forces = -dE/dR via GradientTape
-            compute_stress: If True, compute stress = dE/d(strain)/volume via GradientTape
-
-        Returns:
-            dict with keys:
-                'energy': (n_graphs,) total energy per graph
-                'atomic_energies': (n_atoms,) per-atom energy (E0 + interaction)
-                'node_e0': (n_atoms,) per-atom E0
-                'node_feats': list of node_feats after each layer
-                'layer_outputs': list of dicts with per-layer intermediate results
-                If compute_force=True:
-                'forces': (n_atoms, 3) atomic forces
-                If compute_stress=True:
-                'stress': (n_graphs, 3, 3) stress tensor
-                'virials': (n_graphs, 3, 3) virial tensor
+            forward_mode: one of
+                'inference' — only energy/forces/stress, no intermediates
+                'train'     — energy + atomic_energies (for loss), no debug info
+                'debug'     — full intermediates (original behavior)
         """
+        if forward_mode == 'debug':
+            return self._debug_forward(inputs, compute_force, compute_stress)
+        elif forward_mode == 'train':
+            return self._train_forward(inputs, compute_force, compute_stress)
+        else:
+            return self._inference_forward(inputs, compute_force, compute_stress)
+
+    # ------------------------------------------------------------------
+    # inference_forward: minimal memory, only energy/forces/stress
+    # ------------------------------------------------------------------
+    def _inference_forward(self, inputs, compute_force, compute_stress):
+        """Inference-only forward: returns ONLY energy/forces/stress.
+
+        Key memory optimizations vs debug_forward:
+        - No node_feats_list (overwrite variable each layer)
+        - No layer_outputs dict
+        - No edge_attrs/edge_feats/vectors/lengths in output
+        - No readout lists
+        - No atomic_energies / node_e0 / e0 in output
+        """
+        if compute_force or compute_stress:
+            return self._inference_forward_with_derivatives(
+                inputs, compute_force, compute_stress)
+
+        # Energy-only: no gradient tape needed
+        positions = inputs['positions']
+        edge_index = inputs['edge_index']
+        node_attrs = inputs['node_attrs']
+        batch = tf.cast(inputs['batch'], tf.int32)
+        shifts = inputs.get('shifts', None)
+        cell = inputs.get('cell', None)
+
+        energy = self._inference_core(positions, edge_index, node_attrs,
+                                       batch, shifts, cell)
+        return {'energy': energy}
+
+    def _inference_core(self, positions, edge_index, node_attrs, batch,
+                        shifts=None, cell=None):
+        """Minimal core: returns only total_energy tensor."""
+        n_graphs = tf.reduce_max(batch) + 1
+
+        # Edge vectors and lengths
+        vectors, lengths = get_edge_vectors_and_lengths(
+            positions, edge_index, shifts, cell)
+
+        # E0
+        node_e0 = self.atomic_energies_fn(node_attrs)
+        e0 = scatter_sum(node_e0, batch, dim=0, dim_size=n_graphs)
+
+        # Node embedding
+        node_feats = self.node_embedding(node_attrs)
+
+        # Edge attributes
+        edge_attrs = self.spherical_harmonics(vectors)
+        edge_feats, cutoff = self.radial_embedding(lengths)
+
+        # Multi-layer interaction — overwrite node_feats, don't keep list
+        node_feats_list = []  # still need for readout indexing
+        for interaction, product in zip(self.interactions, self.products):
+            node_feats_3d, sc = interaction(
+                node_attrs=node_attrs, node_feats=node_feats,
+                edge_attrs=edge_attrs, edge_feats=edge_feats,
+                edge_index=edge_index, cutoff=cutoff)
+            node_feats = product(
+                node_feats=node_feats_3d, sc=sc, node_attrs=node_attrs)
+            node_feats_list.append(node_feats)
+
+        # Readout — accumulate directly, no lists
+        total = e0
+        for i, readout in enumerate(self.readouts):
+            feat_idx = -1 if len(self.readouts) == 1 else i
+            node_es = readout(node_feats_list[feat_idx])
+            node_es = tf.squeeze(node_es, axis=-1)
+            energy = scatter_sum(node_es, batch, dim=0, dim_size=n_graphs)
+            total = total + energy
+
+        return total
+
+    def _inference_forward_with_derivatives(self, inputs, compute_force,
+                                             compute_stress):
+        """Inference forward with force/stress — minimal intermediates."""
+        edge_index = inputs['edge_index']
+        node_attrs = inputs['node_attrs']
+        batch = tf.cast(inputs['batch'], tf.int32)
+        unit_shifts = inputs.get('shifts', None)
+        cell_input = inputs.get('cell', None)
+
+        use_strain = (compute_stress and cell_input is not None
+                      and unit_shifts is not None)
+
+        if use_strain:
+            n_graphs = tf.reduce_max(batch) + 1
+            positions = tf.cast(inputs['positions'], self.dtype)
+            cell = tf.cast(cell_input, self.dtype)
+            cell_3d = tf.reshape(cell, tf.concat([[n_graphs], [3, 3]], axis=0))
+            displacement = tf.zeros((n_graphs, 3, 3), dtype=self.dtype)
+
+            with tf.GradientTape(persistent=True, watch_accessed_variables=False) as tape:
+                if compute_force:
+                    tape.watch(positions)
+                tape.watch(displacement)
+
+                sym_disp = 0.5 * (displacement
+                                  + tf.transpose(displacement, [0, 2, 1]))
+                pos_strain = tf.einsum('ni,nic->nc', positions,
+                                       tf.gather(sym_disp, batch))
+                positions_strained = positions + pos_strain
+                cell_strained = cell_3d + tf.matmul(cell_3d, sym_disp)
+
+                sender = edge_index[0]
+                batch_sender = tf.gather(batch, sender)
+                shifts_strained = tf.einsum(
+                    'ni,nic->nc',
+                    tf.cast(unit_shifts, self.dtype),
+                    tf.gather(cell_strained, batch_sender))
+
+                total_energy = self._inference_core(
+                    positions_strained, edge_index, node_attrs, batch,
+                    shifts_strained, None)
+
+            output = {'energy': total_energy}
+
+            if compute_force:
+                grad_pos = tape.gradient(total_energy, positions)
+                if grad_pos is None:
+                    output['forces'] = tf.zeros_like(positions)
+                elif isinstance(grad_pos, tf.IndexedSlices):
+                    output['forces'] = -tf.convert_to_tensor(grad_pos)
+                else:
+                    output['forces'] = -grad_pos
+
+            grad_disp = tape.gradient(total_energy, displacement)
+            if grad_disp is None:
+                virials = tf.zeros((n_graphs, 3, 3), dtype=self.dtype)
+            else:
+                virials = -grad_disp
+
+            volume = tf.abs(tf.linalg.det(cell_3d))
+            stress = -virials / tf.maximum(
+                volume[:, tf.newaxis, tf.newaxis], 1e-30)
+
+            output['virials'] = virials
+            output['stress'] = stress
+            del tape
+            return output
+
+        else:
+            # Force-only (no stress)
+            positions = tf.cast(inputs['positions'], self.dtype)
+
+            with tf.GradientTape(persistent=True,
+                                 watch_accessed_variables=False) as tape:
+                tape.watch(positions)
+                total_energy = self._inference_core(
+                    positions, edge_index, node_attrs, batch,
+                    unit_shifts, cell_input)
+
+            output = {'energy': total_energy}
+
+            if compute_force:
+                grad_pos = tape.gradient(total_energy, positions)
+                if grad_pos is None:
+                    output['forces'] = tf.zeros_like(positions)
+                elif isinstance(grad_pos, tf.IndexedSlices):
+                    output['forces'] = -tf.convert_to_tensor(grad_pos)
+                else:
+                    output['forces'] = -grad_pos
+
+            del tape
+            return output
+
+    # ------------------------------------------------------------------
+    # train_forward: energy + atomic_energies, no debug intermediates
+    # ------------------------------------------------------------------
+    def _train_forward(self, inputs, compute_force, compute_stress):
+        """Training forward: returns energy + atomic_energies for loss.
+
+        Less memory than debug (no layer_outputs, no edge intermediates),
+        but keeps atomic_energies for per-atom loss terms.
+        """
+        if compute_force or compute_stress:
+            return self._train_forward_with_derivatives(
+                inputs, compute_force, compute_stress)
+
+        positions = inputs['positions']
+        edge_index = inputs['edge_index']
+        node_attrs = inputs['node_attrs']
+        batch = tf.cast(inputs['batch'], tf.int32)
+        shifts = inputs.get('shifts', None)
+        cell = inputs.get('cell', None)
+
+        energy, atomic_energies = self._train_core(
+            positions, edge_index, node_attrs, batch, shifts, cell)
+
+        return {'energy': energy, 'atomic_energies': atomic_energies}
+
+    def _train_core(self, positions, edge_index, node_attrs, batch,
+                    shifts=None, cell=None):
+        """Train core: returns (total_energy, atomic_energies)."""
+        n_graphs = tf.reduce_max(batch) + 1
+
+        vectors, lengths = get_edge_vectors_and_lengths(
+            positions, edge_index, shifts, cell)
+
+        node_e0 = self.atomic_energies_fn(node_attrs)
+        e0 = scatter_sum(node_e0, batch, dim=0, dim_size=n_graphs)
+
+        node_feats = self.node_embedding(node_attrs)
+        edge_attrs = self.spherical_harmonics(vectors)
+        edge_feats, cutoff = self.radial_embedding(lengths)
+
+        node_feats_list = []
+        for interaction, product in zip(self.interactions, self.products):
+            node_feats_3d, sc = interaction(
+                node_attrs=node_attrs, node_feats=node_feats,
+                edge_attrs=edge_attrs, edge_feats=edge_feats,
+                edge_index=edge_index, cutoff=cutoff)
+            node_feats = product(
+                node_feats=node_feats_3d, sc=sc, node_attrs=node_attrs)
+            node_feats_list.append(node_feats)
+
+        # Readout
+        node_energies_list = [node_e0]
+        total = e0
+        for i, readout in enumerate(self.readouts):
+            feat_idx = -1 if len(self.readouts) == 1 else i
+            node_es = readout(node_feats_list[feat_idx])
+            node_es = tf.squeeze(node_es, axis=-1)
+            energy = scatter_sum(node_es, batch, dim=0, dim_size=n_graphs)
+            total = total + energy
+            node_energies_list.append(node_es)
+
+        atomic_energies = tf.reduce_sum(
+            tf.stack(node_energies_list, axis=-1), axis=-1)
+
+        return total, atomic_energies
+
+    def _train_forward_with_derivatives(self, inputs, compute_force,
+                                         compute_stress):
+        """Train forward with derivatives."""
+        edge_index = inputs['edge_index']
+        node_attrs = inputs['node_attrs']
+        batch = tf.cast(inputs['batch'], tf.int32)
+        unit_shifts = inputs.get('shifts', None)
+        cell_input = inputs.get('cell', None)
+
+        use_strain = (compute_stress and cell_input is not None
+                      and unit_shifts is not None)
+
+        if use_strain:
+            n_graphs = tf.reduce_max(batch) + 1
+            positions = tf.cast(inputs['positions'], self.dtype)
+            cell = tf.cast(cell_input, self.dtype)
+            cell_3d = tf.reshape(cell, tf.concat([[n_graphs], [3, 3]], axis=0))
+            displacement = tf.zeros((n_graphs, 3, 3), dtype=self.dtype)
+
+            with tf.GradientTape(persistent=True, watch_accessed_variables=False) as tape:
+                if compute_force:
+                    tape.watch(positions)
+                tape.watch(displacement)
+
+                sym_disp = 0.5 * (displacement
+                                  + tf.transpose(displacement, [0, 2, 1]))
+                pos_strain = tf.einsum('ni,nic->nc', positions,
+                                       tf.gather(sym_disp, batch))
+                positions_strained = positions + pos_strain
+                cell_strained = cell_3d + tf.matmul(cell_3d, sym_disp)
+
+                sender = edge_index[0]
+                batch_sender = tf.gather(batch, sender)
+                shifts_strained = tf.einsum(
+                    'ni,nic->nc',
+                    tf.cast(unit_shifts, self.dtype),
+                    tf.gather(cell_strained, batch_sender))
+
+                total_energy, atomic_energies = self._train_core(
+                    positions_strained, edge_index, node_attrs, batch,
+                    shifts_strained, None)
+
+            output = {'energy': total_energy, 'atomic_energies': atomic_energies}
+
+            if compute_force:
+                grad_pos = tape.gradient(total_energy, positions)
+                if grad_pos is None:
+                    output['forces'] = tf.zeros_like(positions)
+                elif isinstance(grad_pos, tf.IndexedSlices):
+                    output['forces'] = -tf.convert_to_tensor(grad_pos)
+                else:
+                    output['forces'] = -grad_pos
+
+            grad_disp = tape.gradient(total_energy, displacement)
+            if grad_disp is None:
+                virials = tf.zeros((n_graphs, 3, 3), dtype=self.dtype)
+            else:
+                virials = -grad_disp
+
+            volume = tf.abs(tf.linalg.det(cell_3d))
+            stress = -virials / tf.maximum(
+                volume[:, tf.newaxis, tf.newaxis], 1e-30)
+
+            output['virials'] = virials
+            output['stress'] = stress
+            del tape
+            return output
+
+        else:
+            positions = tf.cast(inputs['positions'], self.dtype)
+
+            with tf.GradientTape(persistent=True,
+                                 watch_accessed_variables=False) as tape:
+                tape.watch(positions)
+                total_energy, atomic_energies = self._train_core(
+                    positions, edge_index, node_attrs, batch,
+                    unit_shifts, cell_input)
+
+            output = {'energy': total_energy, 'atomic_energies': atomic_energies}
+
+            if compute_force:
+                grad_pos = tape.gradient(total_energy, positions)
+                if grad_pos is None:
+                    output['forces'] = tf.zeros_like(positions)
+                elif isinstance(grad_pos, tf.IndexedSlices):
+                    output['forces'] = -tf.convert_to_tensor(grad_pos)
+                else:
+                    output['forces'] = -grad_pos
+
+            del tape
+            return output
+
+    # ------------------------------------------------------------------
+    # debug_forward: full intermediates (original behavior)
+    # ------------------------------------------------------------------
+    def _debug_forward(self, inputs, compute_force, compute_stress):
+        """Debug forward: returns all intermediates for verification."""
         if compute_force or compute_stress:
             return self._forward_with_derivatives(inputs, compute_force, compute_stress)
 
