@@ -53,56 +53,63 @@ mace-tensorflow is a faithful TensorFlow reproduction of the PyTorch MACE (Multi
   - Modes: energy, energy_forces, energy_forces_stress
 - **Key result: TF-XLA energy-only memory is lower than PyTorch at 6912 atoms**
 - **Key result: TF-XLA energy+forces matches PyTorch at ≤4000 atoms**
-- **Force memory optimization attempts**:
-  - `tf.recompute_grad`: increased memory by 7-12% under XLA (interferes with XLA fusion)
-  - Force chunking (eager mode): far worse, OOMs at 2048 atoms
-  - Non-persistent GradientTape: no measurable change
-  - Skip node_feats_list: minor improvement (~1-2%)
 
 ---
 
-## Current Limitations
+## Optimization Attempts and Negative Results
 
-### 1. SavedModel not suitable for large systems
+All of the following were attempted and **failed** to enable FCC 6912 atoms energy_forces on a 6 GB GPU:
 
-- Peak memory ~3-5× higher than XLA
-- PBC energy correctness bug (E_err ~1.5-10)
-- OOMs at ≥2048 atoms (float64)
-- **Recommendation:** Use TF-XLA for inference, not SavedModel
+### 1. tf.recompute_grad — FAILED
 
-### 2. XLA stress not supported
+- Wrapped `_inference_core` with `@tf.recompute_grad` to discard forward activations
+- **Result: Increased memory by 7-12% under XLA**
+- Reason: XLA already performs its own memory optimization (operator fusion, memory planning). `recompute_grad`'s semantics interfere with XLA's fusion strategy, causing less efficient compiled code.
 
-- XLA compilation fails for the stress path (unsupported ops in strain gradient computation)
-- Only PyTorch and TF eager can compute stress
-- **Workaround:** Use TF eager for stress (small systems only)
+### 2. Force chunking (eager mode) — FAILED
 
-### 3. TF-XLA force large-system memory bottleneck
+- Split force computation into chunks (1000/500/200 atoms), each with its own GradientTape
+- **Result: Eager mode OOMs at 2048 atoms** — far worse than XLA
+- Reason: Eager mode is ~3-5× less memory-efficient than XLA. Chunking doesn't help because each chunk still requires a full forward pass with GradientTape watching all positions.
 
-- TF-XLA energy_forces OOMs at FCC 6912 atoms (6 GB GPU)
-- Root cause: GradientTape must retain all intermediate activations for backward pass
-- TF's GPU allocator does not transparently overflow to system RAM on WSL2 (unlike PyTorch)
-- PyTorch on WSL2 can use unified memory to exceed physical VRAM
+### 3. Non-persistent GradientTape — NO EFFECT
 
-### 4. float32 requires retraining
+- Changed `persistent=True` to `persistent=False` (force-only needs one gradient)
+- **Result: No measurable memory change** — TF already optimizes single-use tapes.
 
-- float32 halves memory but fails all correctness tests (E_err ~1e-2, F_err ~1e-3)
-- The small MACE checkpoint was trained in float64; simply casting weights to float32 introduces unacceptable numerical errors
-- **Requirement:** Retrain model in float32 or use mixed-precision calibration
+### 4. Skip node_feats_list — MINOR
 
-### 5. Results only apply to small checkpoint
+- When `use_last_readout_only=True`, only keep final layer's node_feats instead of list
+- **Result: ~1-2% improvement** — not enough to fix 6912 atoms OOM.
 
-- All benchmarks use the small MACE checkpoint (4 elements, 8×0e+8×1o+8×2e, 3 layers)
-- **Do not extrapolate** to MACE-OMAT, MACE-MP, or OMAT24 foundation models
-- Foundation models have:
-  - 10-100× more parameters
-  - 2-4× more neighbors per atom
-  - More layers and attention heads
-  - Larger cutoffs
-  - Always require force + stress
+### 5. Low-rank TP weights — FAILED (negative result)
+
+- Factorized `tp_weights = radial_MLP(edge_feats)` into `a = MLP_A(edge_feats); tp_weights = a @ B`
+- SVD initialization from teacher weights
+- Tested ranks: 4, 8, 16, 32, full
+- **Result: ALL ranks have IDENTICAL peak memory**
+  - 2048 EF: 1.370 GB for all ranks
+  - 4000 EF: 2.537-2.580 GB for all ranks
+  - 6912 EF: OOM for all ranks
+- **Reason: `a @ B` produces output `[n_edges, weight_numel]` — same shape as original.** Low-rank reduces parameter count but not runtime tensor size. The memory bottleneck is in GradientTape activation storage, not model parameters.
 
 ---
 
-## Benchmark Results Summary
+## Root Cause of Force Memory Bottleneck
+
+The fundamental bottleneck is **TF GradientTape activation storage** during the backward pass:
+
+1. **GradientTape must retain all intermediate activations** for computing `dE/dR`. This includes all 3 interaction layers' scatter/gather, tensor products, spherical harmonics intermediates.
+
+2. **TF's GPU allocator enforces a hard VRAM limit** — it does not transparently overflow to system RAM on WSL2. PyTorch on WSL2 can use unified memory to exceed physical VRAM (e.g., 23.72 GB for 50K atoms).
+
+3. **XLA optimizes the compiled graph** but cannot eliminate the need for activation storage during backward pass — this is a fundamental requirement of automatic differentiation.
+
+4. **Parameter reduction (low-rank) does not help** because the bottleneck is intermediate tensor size, not weight size.
+
+---
+
+## Current Best Results
 
 ### Speed (WSL2 RTX 3060, small MACE, float64)
 
@@ -133,6 +140,63 @@ mace-tensorflow is a faithful TensorFlow reproduction of the PyTorch MACE (Multi
 
 ---
 
+## Current Limitations
+
+### 1. SavedModel not suitable for large systems
+
+- Peak memory ~3-5× higher than XLA
+- PBC energy correctness bug (E_err ~1.5-10)
+- OOMs at ≥2048 atoms (float64)
+- **Recommendation:** Use TF-XLA for inference, not SavedModel
+
+### 2. XLA stress not supported
+
+- XLA compilation fails for the stress path (unsupported ops in strain gradient computation)
+- Only PyTorch and TF eager can compute stress
+- **Workaround:** Use TF eager for stress (small systems only)
+
+### 3. TF-XLA force large-system memory bottleneck
+
+- TF-XLA energy_forces OOMs at FCC 6912 atoms (6 GB GPU)
+- Root cause: GradientTape must retain all intermediate activations for backward pass
+- TF's GPU allocator does not transparently overflow to system RAM on WSL2 (unlike PyTorch)
+- **All Python-level optimization attempts have failed** (recompute, chunking, low-rank)
+
+### 4. float32 requires retraining
+
+- float32 halves memory but fails all correctness tests (E_err ~1e-2, F_err ~1e-3)
+- The small MACE checkpoint was trained in float64; simply casting weights to float32 introduces unacceptable numerical errors
+- **Requirement:** Retrain model in float32 or use mixed-precision calibration
+
+### 5. Results only apply to small checkpoint
+
+- All benchmarks use the small MACE checkpoint (4 elements, 8×0e+8×1o+8×2e, 3 layers)
+- **Do not extrapolate** to MACE-OMAT, MACE-MP, or OMAT24 foundation models
+- Foundation models have:
+  - 10-100× more parameters
+  - 2-4× more neighbors per atom
+  - More layers and attention heads
+  - Larger cutoffs
+  - Always require force + stress
+
+---
+
+## Stopped Routes
+
+The following approaches have been tried and confirmed ineffective for reducing force memory:
+
+| Approach | Result | Reason |
+|----------|--------|--------|
+| `tf.recompute_grad` | +7-12% memory | Interferes with XLA fusion |
+| Force chunking (eager) | OOM at 2048 | Eager mode far less efficient than XLA |
+| Non-persistent GradientTape | No change | TF already optimizes single-use tapes |
+| Skip node_feats_list | ~1-2% improvement | Not enough for 6912 atoms |
+| **Low-rank TP weights** | **No memory change** | Output tensor shape unchanged; bottleneck is activations, not parameters |
+| SavedModel large-system | OOM + correctness bug | Not viable for large PBC systems |
+| float32 hard cast | Correctness fails | Needs retraining |
+
+---
+
 ## Version History
 
 | Version | Tag | Description |
@@ -140,21 +204,29 @@ mace-tensorflow is a faithful TensorFlow reproduction of the PyTorch MACE (Multi
 | v0.1 | `v0.1.0` | Faithful TF MACE reproduction |
 | v0.1.1 | `v0.1.1-benchmark-baseline` | WSL2 RTX 3060 benchmark baseline |
 | v0.2 | `v0.2-xla-acceleration` | XLA-compiled energy/force inference |
-| v0.3 | `v0.3-memory-aware-inference` | Memory-aware inference + HEA benchmark |
+| v0.3 | `v0.3-memory-aware-inference` | Memory-aware inference + HEA benchmark + negative results |
 
 ---
 
-## Next-Stage Options (not started)
+## Viable Next-Stage Directions
 
-These are potential directions for future work, not commitments:
+Python-level optimization has been exhausted. Further progress requires **systems-level work**:
 
-1. **v0.4 — Low-rank TP weights**: Reduce TensorProduct parameter count via low-rank decomposition
-2. **v0.5 — Fused CUDA ops**: Custom CUDA kernels for TensorProduct and SymmetricContraction
-3. **v0.6 — Domain decomposition**: Split large systems into subdomains for distributed inference
-4. **Custom backward pass**: Replace GradientTape with manually implemented force gradient to control activation storage
-5. **TF unified memory**: Configure TF to use `cudaMallocManaged` for transparent system RAM overflow on WSL2
-6. **Larger model benchmark**: Test with medium checkpoint → MACE-MP small → MACE-OMAT
-7. **float32 retraining**: Train MACE in float32 for production deployment
+### 1. Fused TensorProduct / SymmetricContraction kernel (most promising)
+
+Custom CUDA/XLA kernel that avoids materializing the large intermediate tensor `[n_edges, mul1, mul2, 2L+1]` in the UVU tensor product. Currently this tensor is the single largest activation retained by GradientTape. A fused kernel could compute the weighted contraction directly without storing the full CG-contracted tensor.
+
+### 2. Custom backward pass
+
+Replace `tf.GradientTape` with a manually implemented `tf.custom_gradient` that computes `dE/dR` using only the necessary partial derivatives, avoiding storage of all intermediate activations.
+
+### 3. TF unified memory on WSL2
+
+Configure TensorFlow to use `cudaMallocManaged` or similar, allowing GPU memory to overflow to system RAM. This would give TF the same effective memory ceiling as PyTorch on WSL2.
+
+### 4. Larger GPU
+
+On a 12-24 GB GPU, TF-XLA would likely handle 6912 atoms easily (estimated ~5 GB needed).
 
 ---
 
@@ -166,3 +238,4 @@ These are potential directions for future work, not commitments:
 | [BENCHMARK_XLA_WSL2_RTX3060.md](BENCHMARK_XLA_WSL2_RTX3060.md) | v0.2 XLA speed benchmark |
 | [MEMORY_SCALING_HEA_WSL2_RTX3060.md](MEMORY_SCALING_HEA_WSL2_RTX3060.md) | v0.3 HEA memory scaling (inference_forward + dtype) |
 | [FORCE_MEMORY_OPT_WSL2_RTX3060.md](FORCE_MEMORY_OPT_WSL2_RTX3060.md) | v0.3 force memory optimization attempts |
+| [LOWRANK_TP_RESULTS.md](LOWRANK_TP_RESULTS.md) | v0.3 low-rank TP negative result |
