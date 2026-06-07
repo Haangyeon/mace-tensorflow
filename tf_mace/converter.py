@@ -143,6 +143,8 @@ def convert_checkpoint(
     config: Optional[Dict[str, Any]] = None,
     config_path: Optional[str] = None,
     dtype: tf.DType = tf.float64,
+    recompute: bool = False,
+    force_chunk_size: Optional[int] = None,
 ) -> MACEEnergyModel:
     """Convert a PyTorch MACE checkpoint to a TF MACEEnergyModel.
 
@@ -151,6 +153,8 @@ def convert_checkpoint(
         config: Optional config dict (overrides extracted config)
         config_path: Optional path to .json config file (for .npz loading)
         dtype: TF dtype (default float64)
+        recompute: If True, use tf.recompute_grad to trade compute for memory
+        force_chunk_size: If set, compute forces in chunks of this size
 
     Returns:
         MACEEnergyModel with weights loaded from the checkpoint
@@ -204,6 +208,8 @@ def convert_checkpoint(
         radial_MLP=cfg.get("radial_MLP", [64, 64, 64]),
         apply_cutoff=cfg.get("apply_cutoff", True),
         use_last_readout_only=cfg.get("use_last_readout_only", False),
+        recompute=recompute,
+        force_chunk_size=force_chunk_size,
         dtype=dtype,
     )
 

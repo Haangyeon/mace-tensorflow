@@ -49,6 +49,13 @@ dist/
 # Benchmark temp files
 tf_mace/ref_data/_bench_input_*.json
 tf_mace/ref_data/savedmodel_bench/
+tf_mace/ref_data/savedmodel_energy_only/
+tf_mace/ref_data/savedmodel_forces_only/
+tf_mace/ref_data/savedmodel_hea_float32/
+tf_mace/ref_data/savedmodel_hea_float64/
+tf_mace/ref_data/savedmodel_mem_bench/
+tf_mace/ref_data/savedmodel_multi_sig/
+xla_benchmark_pack.tar.gz
 
 # Debug scripts (not for production)
 tf_mace/_check_*.py

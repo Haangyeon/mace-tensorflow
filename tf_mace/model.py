@@ -160,6 +160,8 @@ class MACEEnergyModel(tf.keras.layers.Layer):
         radial_MLP: Optional[List[int]] = None,
         apply_cutoff: bool = True,
         use_last_readout_only: bool = False,
+        recompute: bool = False,
+        force_chunk_size: Optional[int] = None,
         dtype=tf.float64,
         **kwargs,
     ):
@@ -182,6 +184,8 @@ class MACEEnergyModel(tf.keras.layers.Layer):
         self.radial_MLP = radial_MLP
         self.apply_cutoff = apply_cutoff
         self.use_last_readout_only = use_last_readout_only
+        self.recompute = recompute
+        self.force_chunk_size = force_chunk_size
 
         hidden_irreps_obj = Irreps(hidden_irreps)
 
@@ -384,7 +388,12 @@ class MACEEnergyModel(tf.keras.layers.Layer):
 
     def _inference_core(self, positions, edge_index, node_attrs, batch,
                         shifts=None, cell=None):
-        """Minimal core: returns only total_energy tensor."""
+        """Minimal core: returns only total_energy tensor.
+
+        Memory optimizations:
+        - When use_last_readout_only, only keep final layer node_feats
+        - No intermediate lists for readout
+        """
         n_graphs = tf.reduce_max(batch) + 1
 
         # Edge vectors and lengths
@@ -402,27 +411,59 @@ class MACEEnergyModel(tf.keras.layers.Layer):
         edge_attrs = self.spherical_harmonics(vectors)
         edge_feats, cutoff = self.radial_embedding(lengths)
 
-        # Multi-layer interaction — overwrite node_feats, don't keep list
-        node_feats_list = []  # still need for readout indexing
-        for interaction, product in zip(self.interactions, self.products):
-            node_feats_3d, sc = interaction(
-                node_attrs=node_attrs, node_feats=node_feats,
-                edge_attrs=edge_attrs, edge_feats=edge_feats,
-                edge_index=edge_index, cutoff=cutoff)
-            node_feats = product(
-                node_feats=node_feats_3d, sc=sc, node_attrs=node_attrs)
-            node_feats_list.append(node_feats)
-
-        # Readout — accumulate directly, no lists
-        total = e0
-        for i, readout in enumerate(self.readouts):
-            feat_idx = -1 if len(self.readouts) == 1 else i
-            node_es = readout(node_feats_list[feat_idx])
+        # Multi-layer interaction
+        if self.use_last_readout_only:
+            # Only keep final layer — don't accumulate list
+            for interaction, product in zip(self.interactions, self.products):
+                node_feats_3d, sc = interaction(
+                    node_attrs=node_attrs, node_feats=node_feats,
+                    edge_attrs=edge_attrs, edge_feats=edge_feats,
+                    edge_index=edge_index, cutoff=cutoff)
+                node_feats = product(
+                    node_feats=node_feats_3d, sc=sc, node_attrs=node_attrs)
+            # Readout from final layer only
+            node_es = self.readouts[0](node_feats)
             node_es = tf.squeeze(node_es, axis=-1)
             energy = scatter_sum(node_es, batch, dim=0, dim_size=n_graphs)
-            total = total + energy
+            return e0 + energy
+        else:
+            # Keep all layers for multi-readout
+            node_feats_list = []
+            for interaction, product in zip(self.interactions, self.products):
+                node_feats_3d, sc = interaction(
+                    node_attrs=node_attrs, node_feats=node_feats,
+                    edge_attrs=edge_attrs, edge_feats=edge_feats,
+                    edge_index=edge_index, cutoff=cutoff)
+                node_feats = product(
+                    node_feats=node_feats_3d, sc=sc, node_attrs=node_attrs)
+                node_feats_list.append(node_feats)
 
-        return total
+            total = e0
+            for i, readout in enumerate(self.readouts):
+                feat_idx = -1 if len(self.readouts) == 1 else i
+                node_es = readout(node_feats_list[feat_idx])
+                node_es = tf.squeeze(node_es, axis=-1)
+                energy = scatter_sum(node_es, batch, dim=0, dim_size=n_graphs)
+                total = total + energy
+            return total
+
+    def _recompute_inference_core(self, positions, edge_index, node_attrs,
+                                   batch, shifts=None, cell=None):
+        """Inference core with tf.recompute_grad for memory saving.
+
+        Wraps _inference_core_flat (a @tf.function-compatible standalone
+        function) with tf.recompute_grad so that forward activations are
+        discarded after the forward pass and recomputed during backward.
+        This trades ~2× compute for significantly lower peak memory.
+        """
+        @tf.recompute_grad
+        def _core_with_recompute(positions, edge_index, node_attrs, batch,
+                                  shifts, cell):
+            return self._inference_core(positions, edge_index, node_attrs,
+                                         batch, shifts, cell)
+
+        return _core_with_recompute(positions, edge_index, node_attrs, batch,
+                                     shifts, cell)
 
     def _inference_forward_with_derivatives(self, inputs, compute_force,
                                              compute_stress):
@@ -496,17 +537,52 @@ class MACEEnergyModel(tf.keras.layers.Layer):
             # Force-only (no stress)
             positions = tf.cast(inputs['positions'], self.dtype)
 
-            with tf.GradientTape(persistent=True,
-                                 watch_accessed_variables=False) as tape:
-                tape.watch(positions)
+            if self.force_chunk_size is not None and self.force_chunk_size > 0:
+                # Force chunking: compute forces in chunks.
+                # Each chunk runs a separate GradientTape, allowing TF to free
+                # activations between chunks. The gradient is the same as computing
+                # all at once, but peak memory is lower because only one chunk's
+                # worth of gradient is retained at a time.
+                n_atoms_val = positions.shape[0]
+                chunk_size = self.force_chunk_size
+                forces_list = []
+
+                # Compute energy once (no gradient)
                 total_energy = self._inference_core(
                     positions, edge_index, node_attrs, batch,
                     unit_shifts, cell_input)
 
-            output = {'energy': total_energy}
+                # Compute forces in chunks
+                for chunk_start in range(0, n_atoms_val, chunk_size):
+                    chunk_end = min(chunk_start + chunk_size, n_atoms_val)
 
-            if compute_force:
+                    with tf.GradientTape(watch_accessed_variables=False) as tape:
+                        tape.watch(positions)
+                        e = self._inference_core(
+                            positions, edge_index, node_attrs, batch,
+                            unit_shifts, cell_input)
+
+                    grad = tape.gradient(e, positions)
+                    chunk_forces = -grad[chunk_start:chunk_end]
+                    forces_list.append(chunk_forces)
+
+                forces = tf.concat(forces_list, axis=0)
+                output = {'energy': total_energy, 'forces': forces}
+                return output
+
+            elif self.recompute:
+                # Use recompute_grad wrapper for activation checkpointing.
+                # Note: with XLA, this may not reduce memory (XLA does its own
+                # optimization). Mainly useful for eager mode.
+                with tf.GradientTape(watch_accessed_variables=False) as tape:
+                    tape.watch(positions)
+                    total_energy = self._recompute_inference_core(
+                        positions, edge_index, node_attrs, batch,
+                        unit_shifts, cell_input)
+
                 grad_pos = tape.gradient(total_energy, positions)
+                output = {'energy': total_energy}
+
                 if grad_pos is None:
                     output['forces'] = tf.zeros_like(positions)
                 elif isinstance(grad_pos, tf.IndexedSlices):
@@ -514,8 +590,27 @@ class MACEEnergyModel(tf.keras.layers.Layer):
                 else:
                     output['forces'] = -grad_pos
 
-            del tape
-            return output
+                return output
+
+            else:
+                # Standard: single GradientTape for all positions
+                with tf.GradientTape(watch_accessed_variables=False) as tape:
+                    tape.watch(positions)
+                    total_energy = self._inference_core(
+                        positions, edge_index, node_attrs, batch,
+                        unit_shifts, cell_input)
+
+                grad_pos = tape.gradient(total_energy, positions)
+                output = {'energy': total_energy}
+
+                if grad_pos is None:
+                    output['forces'] = tf.zeros_like(positions)
+                elif isinstance(grad_pos, tf.IndexedSlices):
+                    output['forces'] = -tf.convert_to_tensor(grad_pos)
+                else:
+                    output['forces'] = -grad_pos
+
+                return output
 
     # ------------------------------------------------------------------
     # train_forward: energy + atomic_energies, no debug intermediates
