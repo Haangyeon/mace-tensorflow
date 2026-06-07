@@ -42,6 +42,7 @@ class RealAgnosticResidualInteractionBlock(tf.keras.layers.Layer):
         avg_num_neighbors: float,
         edge_irreps: Optional[Union[str, Irreps]] = None,
         radial_MLP: Optional[List[int]] = None,
+        tp_rank: Optional[int] = None,
         dtype=tf.float64,
         **kwargs
     ):
@@ -58,6 +59,7 @@ class RealAgnosticResidualInteractionBlock(tf.keras.layers.Layer):
         if radial_MLP is None:
             radial_MLP = [64, 64, 64]
         self.radial_MLP = radial_MLP
+        self.tp_rank = tp_rank
 
         if edge_irreps is None:
             edge_irreps = self.node_feats_irreps
@@ -78,12 +80,32 @@ class RealAgnosticResidualInteractionBlock(tf.keras.layers.Layer):
             instructions=instructions, dtype=dtype
         )
 
-        # 3. conv_tp_weights: radial MLP
+        # 3. conv_tp_weights: radial MLP (optionally low-rank)
         input_dim = self.edge_feats_irreps.num_irreps
-        self.conv_tp_weights = E3nnFullyConnectedNet(
-            [input_dim] + self.radial_MLP + [self.conv_tp.weight_numel],
-            activation="silu", dtype=dtype
-        )
+        weight_numel = self.conv_tp.weight_numel
+
+        if tp_rank is not None and tp_rank < weight_numel:
+            # Low-rank: radial MLP outputs [rank], then multiply by B [rank, weight_numel]
+            self.conv_tp_weights = E3nnFullyConnectedNet(
+                [input_dim] + self.radial_MLP + [tp_rank],
+                activation="silu", dtype=dtype
+            )
+            # Low-rank projection matrix: [rank, weight_numel]
+            # Initialized from teacher's full-rank weights via SVD in distillation
+            self.tp_rank_proj = self.add_weight(
+                name='tp_rank_proj',
+                shape=(tp_rank, weight_numel),
+                initializer='glorot_uniform',
+                dtype=dtype,
+                trainable=True,
+            )
+        else:
+            # Full-rank (original): radial MLP directly outputs [weight_numel]
+            self.conv_tp_weights = E3nnFullyConnectedNet(
+                [input_dim] + self.radial_MLP + [weight_numel],
+                activation="silu", dtype=dtype
+            )
+            self.tp_rank_proj = None
 
         # 4. linear: irreps_mid -> irreps_out (= target_irreps)
         self.irreps_out = self.target_irreps
@@ -127,7 +149,13 @@ class RealAgnosticResidualInteractionBlock(tf.keras.layers.Layer):
         node_feats_up = self.linear_up(node_feats)
 
         # 3. Radial MLP -> tp_weights
-        tp_weights = self.conv_tp_weights(edge_feats)
+        if self.tp_rank_proj is not None:
+            # Low-rank: a = MLP(edge_feats) [n_edges, rank], tp_weights = a @ B
+            a = self.conv_tp_weights(edge_feats)
+            tp_weights = a @ tf.cast(self.tp_rank_proj, self.dtype)
+        else:
+            # Full-rank: tp_weights = MLP(edge_feats) [n_edges, weight_numel]
+            tp_weights = self.conv_tp_weights(edge_feats)
         if cutoff is not None:
             tp_weights = tp_weights * tf.cast(cutoff, self.dtype)
 

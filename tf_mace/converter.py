@@ -145,6 +145,7 @@ def convert_checkpoint(
     dtype: tf.DType = tf.float64,
     recompute: bool = False,
     force_chunk_size: Optional[int] = None,
+    tp_rank: Optional[int] = None,
 ) -> MACEEnergyModel:
     """Convert a PyTorch MACE checkpoint to a TF MACEEnergyModel.
 
@@ -155,6 +156,7 @@ def convert_checkpoint(
         dtype: TF dtype (default float64)
         recompute: If True, use tf.recompute_grad to trade compute for memory
         force_chunk_size: If set, compute forces in chunks of this size
+        tp_rank: If set, use low-rank TP weights with this rank
 
     Returns:
         MACEEnergyModel with weights loaded from the checkpoint
@@ -210,6 +212,7 @@ def convert_checkpoint(
         use_last_readout_only=cfg.get("use_last_readout_only", False),
         recompute=recompute,
         force_chunk_size=force_chunk_size,
+        tp_rank=tp_rank,
         dtype=dtype,
     )
 
@@ -249,9 +252,34 @@ def _load_state_dict(model: MACEEnergyModel, sd: dict):
         layer_idx = 0
         while f"{prefix}.conv_tp_weights.layer{layer_idx}.weight" in sd:
             key = f"{prefix}.conv_tp_weights.layer{layer_idx}.weight"
-            interaction.conv_tp_weights.layer_weights[layer_idx].assign(
-                sd[key].astype(np.float64)
-            )
+            teacher_weight = sd[key].astype(np.float64)
+
+            if interaction.tp_rank_proj is not None:
+                # Low-rank mode: check if this is the last layer
+                n_layers = len(interaction.conv_tp_weights.layer_weights)
+                if layer_idx == n_layers - 1:
+                    # Last layer: teacher has shape [h, weight_numel],
+                    # student has shape [h, rank]. Initialize via SVD.
+                    # Also initialize tp_rank_proj from SVD.
+                    U, S, Vt = np.linalg.svd(teacher_weight, full_matrices=False)
+                    rank = interaction.tp_rank_proj.shape[0]
+                    # Student last layer: U[:, :rank] * S[:rank]
+                    student_last = (U[:, :rank] * S[:rank]).astype(np.float64)
+                    interaction.conv_tp_weights.layer_weights[layer_idx].assign(
+                        student_last
+                    )
+                    # tp_rank_proj: Vt[:rank, :]
+                    interaction.tp_rank_proj.assign(Vt[:rank, :].astype(np.float64))
+                else:
+                    # Non-last layers: same shape, load directly
+                    interaction.conv_tp_weights.layer_weights[layer_idx].assign(
+                        teacher_weight
+                    )
+            else:
+                # Full-rank: load directly
+                interaction.conv_tp_weights.layer_weights[layer_idx].assign(
+                    teacher_weight
+                )
             layer_idx += 1
 
         # linear

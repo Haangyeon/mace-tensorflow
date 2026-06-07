@@ -162,6 +162,7 @@ class MACEEnergyModel(tf.keras.layers.Layer):
         use_last_readout_only: bool = False,
         recompute: bool = False,
         force_chunk_size: Optional[int] = None,
+        tp_rank: Optional[int] = None,
         dtype=tf.float64,
         **kwargs,
     ):
@@ -186,6 +187,7 @@ class MACEEnergyModel(tf.keras.layers.Layer):
         self.use_last_readout_only = use_last_readout_only
         self.recompute = recompute
         self.force_chunk_size = force_chunk_size
+        self.tp_rank = tp_rank
 
         hidden_irreps_obj = Irreps(hidden_irreps)
 
@@ -260,6 +262,7 @@ class MACEEnergyModel(tf.keras.layers.Layer):
             hidden_irreps=hidden_irreps_out,
             avg_num_neighbors=avg_num_neighbors,
             radial_MLP=radial_MLP,
+            tp_rank=tp_rank,
             dtype=dtype,
         )
         self.interactions.append(inter_first)
@@ -292,6 +295,7 @@ class MACEEnergyModel(tf.keras.layers.Layer):
                 hidden_irreps=hidden_irreps_out,
                 avg_num_neighbors=avg_num_neighbors,
                 radial_MLP=radial_MLP,
+                tp_rank=tp_rank,
                 dtype=dtype,
             )
             self.interactions.append(inter)
